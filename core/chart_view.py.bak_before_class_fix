@@ -1,0 +1,40 @@
+import math
+
+import time
+
+import uuid
+
+import json
+
+import bisect
+
+from typing import Optional, List, Tuple, Dict, Any
+
+from datetime import datetime, timezone
+
+from PyQt6.QtCore import Qt, QRectF, QPointF, pyqtSignal, QTimer, QSize, QEvent
+
+from PyQt6.QtGui import QPainter, QPen, QColor, QFont, QMouseEvent, QWheelEvent, QKeyEvent, QPixmap, QBrush
+
+from PyQt6.QtWidgets import QWidget, QApplication, QDialog  # QDialog hinzugefügt!
+
+from undo import UndoManager
+
+from core.objects.base import (
+    DrawingObject,
+    EditHandle,
+    Candle,
+    InteractionState,
+    FIBO_LEVELS_WAVEBASIS_DEFAULT,
+)
+
+from core.wave_engine import WaveBasis
+
+from core.wave_tools import WaveTools
+
+from utils.color import mk_color
+
+from utils.geometry import clamp, it, point_segment_distance_squared
+
+from utils.cache import PixmapCache
+class ChartView(QWidget):

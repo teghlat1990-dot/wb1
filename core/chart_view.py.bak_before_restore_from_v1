@@ -1,0 +1,131 @@
+import math
+
+import time
+
+import uuid
+
+import json
+
+import bisect
+
+from typing import Optional, List, Tuple, Dict, Any
+
+from datetime import datetime, timezone
+
+from PyQt6.QtCore import Qt, QRectF, QPointF, pyqtSignal, QTimer, QSize, QEvent
+
+from PyQt6.QtGui import QPainter, QPen, QColor, QFont, QMouseEvent, QWheelEvent, QKeyEvent, QPixmap, QBrush
+
+from PyQt6.QtWidgets import QWidget, QApplication, QDialog  # QDialog hinzugefügt!
+
+from undo import UndoManager
+
+from core.objects.base import (
+    DrawingObject,
+    EditHandle,
+    Candle,
+    InteractionState,
+    FIBO_LEVELS_WAVEBASIS_DEFAULT,
+)
+
+from core.wave_engine import WaveBasis
+
+from core.wave_tools import WaveTools
+
+from utils.color import mk_color
+
+from utils.geometry import clamp, it, point_segment_distance_squared
+
+from utils.cache import PixmapCache
+class ChartView(QWidget):
+    """Haupt-Chart-Komponente (Stub, damit UI startet)."""
+    selection_changed = pyqtSignal(object)
+    zoom_changed = pyqtSignal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # Minimal defaults expected by Toolbar/MainWindow
+        self.timeframe = "1D"
+        self.symbol = getattr(parent, 'default_symbol', 'EURUSD') if parent else 'EURUSD'
+        self._status_cb = None
+
+        self.wavetools = WaveTools()
+    def set_timeframe(self, tf: str) -> None:
+        self.timeframe = tf
+
+    def get_timeframe(self) -> str:
+        return getattr(self, 'timeframe', '1D')
+
+    def get_wavetools(self):
+        """Return WaveTools instance (used by Toolbar/UI)."""
+        wt = getattr(self, 'wavetools', None)
+        if wt is None:
+            wt = WaveTools()
+            self.wavetools = wt
+        return wt
+
+    def load_candles_for_range(self, timeframe: str, reason: str = "") -> None:
+        """Load candles for a given timeframe.
+        Stub implementation so UI can start; real provider wiring comes later.
+        """
+        self.timeframe = timeframe
+        # minimal storage expected by other parts
+        if not hasattr(self, 'candles'):
+            self.candles = []
+        msg = f"📢 (stub) candles: symbol={getattr(self,'symbol','')} tf={timeframe} reason={reason}".strip()
+        try:
+            self._status(msg)
+        except Exception:
+            pass
+        # trigger repaint
+        try:
+            self.update()
+        except Exception:
+            pass
+
+    def set_status_callback(self, cb):
+        """Register a status callback (used by MainWindow)."""
+        self._status_cb = cb
+
+    def _status(self, text: str) -> None:
+        """Emit status text via callback (best-effort)."""
+        cb = getattr(self, '_status_cb', None)
+        if cb:
+            try:
+                cb(text)
+            except Exception:
+                pass
+
+
+    def to_dict(self) -> dict:
+        """Serialize minimal chart state for autosave (stub)."""
+        return {
+            "symbol": getattr(self, "symbol", ""),
+            "timeframe": getattr(self, "timeframe", "1D"),
+            # keep placeholders so loader code doesn't break
+            "objects": [],
+            "wavetools": {},
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict, parent=None):
+        """Re-create ChartView from autosave dict (stub)."""
+        obj = cls(parent)
+        try:
+            obj.symbol = d.get("symbol", getattr(obj, "symbol", ""))
+            obj.timeframe = d.get("timeframe", getattr(obj, "timeframe", "1D"))
+        except Exception:
+            pass
+        return obj
+
+    def set_tool(self, tool_name: str) -> None:
+        """Select active tool (called by MainWindow/Toolbar). Stub."""
+        self.current_tool = tool_name
+        try:
+            self._status(f"Tool: {tool_name}")
+        except Exception:
+            pass
+        try:
+            self.update()
+        except Exception:
+            pass

@@ -1,0 +1,1787 @@
+"""
+ChartView - Hauptkomponente für Chart-Darstellung und Interaktion
+VOLLSTÄNDIGE VERSION - ALLE METHODEN ENTHALTEN
+"""
+
+import math
+import time
+import uuid
+import json
+import bisect
+from typing import Optional, List, Tuple, Dict, Any
+from datetime import datetime, timezone
+
+from PyQt6.QtCore import Qt, QRectF, QPointF, pyqtSignal, QTimer, QSize, QEvent
+from PyQt6.QtGui import QPainter, QPen, QColor, QFont, QMouseEvent, QWheelEvent, QKeyEvent, QPixmap, QBrush
+from PyQt6.QtWidgets import QWidget, QApplication, QDialog  # QDialog hinzugefügt!
+
+from core.objects.base import (
+    DrawingObject, EditHandle, Candle, 
+    InteractionState, FIBO_LEVELS_WAVEBASIS_DEFAULT
+)
+from core.wave_engine import WaveBasis
+from core.wave_tools import WaveTools
+from utils.color import mk_color
+from utils.geometry import clamp, it, point_segment_distance_squared
+from utils.cache import PixmapCache
+
+
+class ChartView(QWidget):
+
+    # MDP_ALIAS_PROPERTY_V1
+    # Keep compatibility: some code uses .market_data_provider, other uses .market_data_provider
+    @property
+    def market_data_provider(self):
+        return getattr(self, '_market_data_provider', None)
+
+    @market_data_provider.setter
+    def market_data_provider(self, provider):
+        self._market_data_provider = provider
+
+    """Haupt-Chart-Komponente mit vollständiger Funktionalität."""
+    
+    selection_changed = pyqtSignal(object)
+    zoom_changed = pyqtSignal(float)
+    
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        
+        # ----------------------------
+        # Engine & Cache
+        # ----------------------------
+        self.wavebasis = WaveBasis()
+        self.cache = PixmapCache()
+        self.debug_enabled = True
+        self._status_cb = None
+        
+        # ----------------------------
+        # Chart Daten
+        # ----------------------------
+        self.timeframe = "H1"
+        self.symbol = "EURUSD"
+        self._market_data_provider = None  # MDP_ALIAS_PROPERTY_V1
+        self.candles: List[Candle] = []
+        self._candles_ts: List[float] = []
+        self.visible_first_index = 0
+        self.visible_count = 200
+        self.padding_top = 0.05
+        self.padding_bottom = 0.05
+        
+        # View-Cache für schnelle Koordinaten
+        self._vis_low = 0.0
+        self._vis_high = 0.0
+        self._vis_span = 1.0
+        self._vis_first_t = 0.0
+        self._vis_last_t = 0.0
+        
+        # ----------------------------
+        # Objekte & Selektion
+        # ----------------------------
+        self.objects: List[DrawingObject] = []
+        self.selected_object_id: Optional[str] = None
+        self.selected_candle_index: Optional[int] = None
+        
+        # ----------------------------
+        # Werkzeuge & Interaktion
+        # ----------------------------
+        self.current_tool = "select"
+        self._tool_click_state: Dict[str, List[Tuple[float, float]]] = {}
+        self._tool_required_clicks = {
+            "hline": 1,
+            "line": 2, "channel": 2, "fibo_price": 2, "fibo_time": 2,
+            "ew_impulse": 6, "ew_abc": 4, "ew_wxy": 4,
+            "ew_wxyxz": 6, "ew_triangle": 6, "ew_ld": 6, "ew_ed": 6,
+        }
+        
+        # ----------------------------
+        # Interaktions-Zustand
+        # ----------------------------
+        self._interaction_state = InteractionState.IDLE
+        self._hover_pos: Optional[QPointF] = None
+        self._panning = False
+        self._pan_start_x = 0.0
+        self._visible_first_at_pan_start = 0.0
+        self._handle_hit_radius = 6.0
+        
+        # Drag & Drop
+        self._dragging_object_id: Optional[str] = None
+        self._dragging_point_index: Optional[int] = None
+        self._dragging_handle_role: Optional[str] = None
+        self._drag_start_pos_model: Optional[QPointF] = None
+        self._drag_start_points: List[Tuple[float, float]] = []
+        self._drag_start_mouse_pos_screen: Optional[QPointF] = None
+        self._drag_start_channel_offset = (0.0, 10.0)
+        
+        # ----------------------------
+        # Undo/Redo
+        # ----------------------------
+        self._undo_stack: List[Dict[str, Any]] = []
+        self._redo_stack: List[Dict[str, Any]] = []
+        self._max_undo_states = 50
+        
+        # ----------------------------
+        # Overlay
+        # ----------------------------
+        self._next_subwaves_overlay: Optional[Dict[str, Any]] = None
+        self._next_subwaves_locked = False
+        
+        # ----------------------------
+        # Wave Animation Timer
+        # ----------------------------
+        self._wave_repaint_timer = QTimer(self)
+        self._wave_repaint_timer.setInterval(100)
+        self._wave_repaint_timer.timeout.connect(self._on_wave_repaint_tick)
+        if self.wavebasis.wavetools.wave_animation_enabled:
+            self._wave_repaint_timer.start()
+        
+        # Initial data laden
+        self.load_candles_for_range(self.timeframe, reason="init")
+    
+    # ------------------------------------------------------------------
+    # Daten Management
+    # ------------------------------------------------------------------
+    def load_candles_for_range(self, tf: str, t_start: Optional[float] = None,
+                               t_end: Optional[float] = None, limit: int = 2000,
+                               reason: str = "") -> None:
+        """Lädt Kerzen vom Provider oder generiert Dummy-Daten."""
+        dt = self._get_timeframe_seconds(tf)
+        now = time.time()
+        t_end_eff = t_end if t_end is not None else now
+        t_start_eff = t_start if t_start is not None else (t_end_eff - dt * 1000)
+        
+        if self.market_data_provider:
+            try:
+                candles = self.market_data_provider.fetch_candles(
+                    symbol=self.symbol, timeframe=tf,
+                    t_start=t_start_eff, t_end=t_end_eff, limit=limit
+                )
+                if candles:
+                    self.candles = candles
+                    self._candles_ts = [c.timestamp for c in candles]
+                    self.timeframe = tf
+                    self.visible_first_index = 0
+                    self.visible_count = min(200, len(candles))
+                    self._update_view_state()
+                    self.cache.invalidate_all()
+                    self.update()
+                    self._status(f"[data] {self.symbol} {tf} {len(candles)} candles")
+                    return
+            except Exception as e:
+                self._status(f"[data] Provider error: {e}")
+        
+        self._generate_dummy_candles(tf, t_start_eff, t_end_eff)
+
+
+    def set_status(self, msg):
+        """Setzt Status-Nachricht"""
+        if hasattr(self, '_status_cb') and self._status_cb:
+            try:
+                self._status_cb(msg)
+            except:
+                pass
+        print(f"📢 {msg}")
+ 
+    def _generate_dummy_candles(self, tf: str, t_start: float, t_end: float) -> None:
+        """Generiert Dummy-Kerzen."""
+        self.candles.clear()
+        dt = self._get_timeframe_seconds(tf)
+        t = t_start
+        price = 1.1000
+        i = 0
+        
+        while t < t_end:
+            change = math.sin(i * 0.05) * 0.0015
+            o = price
+            c = price + change
+            h = max(o, c) + 0.0008
+            l = min(o, c) - 0.0008
+            self.candles.append(Candle(t, o, h, l, c))
+            price = c
+            t += dt
+            i += 1
+        
+        self._candles_ts = [c.timestamp for c in self.candles]
+        self.visible_first_index = 0
+        self.visible_count = min(200, len(self.candles))
+        self._update_view_state()
+        self.cache.invalidate_all()
+    
+    def _get_timeframe_seconds(self, tf: str) -> int:
+        """Konvertiert Timeframe in Sekunden."""
+        return {"M1": 60, "M5": 300, "M15": 900,
+                "H1": 3600, "H4": 14400, "D1": 86400}.get(tf, 3600)
+    
+    def _get_lower_timeframe(self, tf: str) -> Optional[str]:
+        """Gibt nächstkleineren Timeframe zurück."""
+        return {"D1": "H4", "H4": "H1", "H1": "M15", "M15": "M5", "M5": "M1"}.get(tf)
+    
+    # ------------------------------------------------------------------
+    # View-State & Koordinaten
+    # ------------------------------------------------------------------
+    def _update_view_state(self) -> None:
+        """Aktualisiert die View-Parameter."""
+        if not self.candles:
+            return
+        
+        self.visible_first_index = int(clamp(self.visible_first_index, 0, max(0, len(self.candles) - 1)))
+        self.visible_count = int(clamp(self.visible_count, 10, len(self.candles)))
+        
+        visible = self.candles[self.visible_first_index:self.visible_first_index + self.visible_count]
+        if not visible:
+            return
+        
+        self._vis_low = min(c.low for c in visible)
+        self._vis_high = max(c.high for c in visible)
+        span = self._vis_high - self._vis_low
+        if span <= 0:
+            span = 1.0
+        
+        self._vis_low -= span * self.padding_bottom
+        self._vis_high += span * self.padding_top
+        self._vis_span = self._vis_high - self._vis_low
+        if self._vis_span <= 0:
+            self._vis_span = 1.0
+        
+        self._vis_first_t = self.candles[self.visible_first_index].timestamp
+        last_idx = min(len(self.candles) - 1, self.visible_first_index + self.visible_count - 1)
+        self._vis_last_t = self.candles[last_idx].timestamp
+    
+    def _time_to_x(self, t: float) -> float:
+        """Konvertiert Zeit in X-Koordinate."""
+        if not self.candles:
+            return 30
+        chart_rect = QRectF(30, 10, self.width() - 60, self.height() - 40)
+        if self._vis_last_t == self._vis_first_t:
+            return chart_rect.left()
+        return chart_rect.left() + (t - self._vis_first_t) / (self._vis_last_t - self._vis_first_t) * chart_rect.width()
+    
+    def _price_to_y(self, price: float) -> float:
+        """Konvertiert Preis in Y-Koordinate."""
+        if not self.candles:
+            return 10
+        chart_rect = QRectF(30, 10, self.width() - 60, self.height() - 40)
+        return chart_rect.bottom() - (price - self._vis_low) / self._vis_span * chart_rect.height()
+    
+    def _x_to_time(self, x: float) -> float:
+        """Konvertiert X-Koordinate in Zeit."""
+        if not self.candles:
+            return 0
+        chart_rect = QRectF(30, 10, self.width() - 60, self.height() - 40)
+        f = clamp((x - chart_rect.left()) / chart_rect.width(), 0.0, 1.0)
+        return self._vis_first_t + f * (self._vis_last_t - self._vis_first_t)
+    
+    def _y_to_price(self, y: float) -> float:
+        """Konvertiert Y-Koordinate in Preis."""
+        if not self.candles:
+            return 0
+        chart_rect = QRectF(30, 10, self.width() - 60, self.height() - 40)
+        f = clamp((chart_rect.bottom() - y) / chart_rect.height(), 0.0, 1.0)
+        return self._vis_low + f * self._vis_span
+    
+    def _model_pos_from_point(self, pt: QPointF) -> Tuple[float, float]:
+        """Konvertiert Bildschirm- in Modell-Koordinaten."""
+        return self._x_to_time(pt.x()), self._y_to_price(pt.y())
+    
+    # ------------------------------------------------------------------
+    # Objekt Management
+    # ------------------------------------------------------------------
+    def add_object(self, obj: DrawingObject) -> None:
+        """Fügt ein Zeichenobjekt hinzu."""
+        self._push_undo_state()
+        self.objects.append(obj)
+        self.cache.invalidate_objects()
+        self.update()
+    
+    def remove_object(self, obj_id: str) -> None:
+        """Entfernt ein Zeichenobjekt."""
+        self._push_undo_state()
+        self.objects = [o for o in self.objects if o.id != obj_id]
+        if self.selected_object_id == obj_id:
+            self.selected_object_id = None
+        self.cache.invalidate_objects()
+        self.update()
+    
+    def delete_selected(self) -> None:
+        """Löscht das ausgewählte Objekt."""
+        if self.selected_object_id:
+            self.remove_object(self.selected_object_id)
+            self._status("Objekt gelöscht")
+    
+    def copy_selected_objects(self) -> None:
+        """Kopiert ausgewählte Objekte in die Zwischenablage."""
+        if not self.selected_object_id:
+            self._status("Kein Objekt ausgewählt")
+            return
+        
+        obj = next((o for o in self.objects if o.id == self.selected_object_id), None)
+        if not obj:
+            return
+        
+        data = {
+            'version': 1,
+            'objects': [{
+                'kind': obj.kind,
+                'points': obj.points.copy(),
+                'color': obj.color,
+                'width': obj.width,
+                'alpha': obj.alpha,
+                'visible': obj.visible,
+                'locked': obj.locked,
+                'extra': obj.extra.copy(),
+            }]
+        }
+        QApplication.clipboard().setText(json.dumps(data))
+        self._status("Objekt kopiert")
+    
+    def paste_objects(self) -> None:
+        """Fügt Objekte aus der Zwischenablage ein."""
+        text = QApplication.clipboard().text()
+        if not text:
+            self._status("Zwischenablage leer")
+            return
+        
+        try:
+            data = json.loads(text)
+            if data.get('version') != 1:
+                self._status("Falsches Format")
+                return
+            
+            self._push_undo_state()
+            for obj_data in data.get('objects', []):
+                obj_data['id'] = str(uuid.uuid4())
+                for i, (t, p) in enumerate(obj_data['points']):
+                    obj_data['points'][i] = (t + 3600, p + 0.0010)
+                self.objects.append(DrawingObject(**obj_data))
+            
+            self.cache.invalidate_objects()
+            self.update()
+            self._status(f"{len(data.get('objects', []))} Objekt(e) eingefügt")
+        except Exception as e:
+            self._status(f"Fehler: {e}")
+    
+    # ------------------------------------------------------------------
+    # Hit Testing
+    # ------------------------------------------------------------------
+    def _iter_object_handles(self, obj: DrawingObject) -> List[Tuple[EditHandle, QPointF]]:
+        """Generiert Edit-Handles für ein Objekt."""
+        handles = []
+        for i, (t, p) in enumerate(obj.points):
+            handles.append((
+                EditHandle(obj.id, "point", i),
+                QPointF(self._time_to_x(t), self._price_to_y(p))
+            ))
+        
+        if obj.kind == "channel" and len(obj.points) == 2:
+            x0, y0 = self._time_to_x(obj.points[0][0]), self._price_to_y(obj.points[0][1])
+            x1, y1 = self._time_to_x(obj.points[1][0]), self._price_to_y(obj.points[1][1])
+            mx, my = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+            off_x, off_y = obj.extra.get("channel_offset", (0.0, 10.0))
+            handles.append((
+                EditHandle(obj.id, "channel_offset", -1),
+                QPointF(mx + off_x, my + off_y)
+            ))
+        
+        return handles
+    
+    def _hit_test(self, pos: QPointF):
+        """Testet ob ein Objekt getroffen wurde."""
+        tol = 9.0
+        tol2 = tol * tol
+        px, py = pos.x(), pos.y()
+        
+        best_obj = None
+        best_dist2 = float('inf')
+        
+        for obj in reversed(self.objects):
+            if not obj.visible:
+                continue
+            
+            sp = []
+            for t, p in obj.points:
+                sp.append((self._time_to_x(t), self._price_to_y(p)))
+            
+            for i in range(len(sp) - 1):
+                x1, y1 = sp[i]
+                x2, y2 = sp[i+1]
+                d2 = point_segment_distance_squared(px, py, x1, y1, x2, y2)
+                if d2 < best_dist2:
+                    best_dist2 = d2
+                    best_obj = obj
+        
+        if best_obj and best_dist2 <= tol2:
+            return best_obj, None
+        return None, None
+    
+    def _hit_test_handles(self, pos: QPointF):
+        """Testet ob ein Handle getroffen wurde."""
+        r2 = self._handle_hit_radius ** 2
+        px, py = pos.x(), pos.y()
+        
+        best_obj = None
+        best_handle = None
+        best_d2 = float('inf')
+        
+        for obj in reversed(self.objects):
+            if not obj.visible or obj.locked:
+                continue
+            for handle, hpos in self._iter_object_handles(obj):
+                d2 = (hpos.x() - px) ** 2 + (hpos.y() - py) ** 2
+                if d2 <= r2 and d2 < best_d2:
+                    best_d2 = d2
+                    best_obj = obj
+                    best_handle = handle
+        
+        if best_obj and best_handle:
+            return best_obj, best_handle.point_index
+        return None, None
+    
+    # ------------------------------------------------------------------
+    # Tool Management
+    # ------------------------------------------------------------------
+    def set_tool(self, name: str) -> None:
+        """Setzt das aktuelle Werkzeug."""
+        self.current_tool = name
+        self._interaction_state = InteractionState.IDLE
+        self._dragging_object_id = None
+        self._dragging_point_index = None
+        self._panning = False
+        self._tool_click_state.pop(name, None)
+        self.update()
+    
+    def reset_tool_state(self, reason: str = "") -> None:
+        """Setzt den Werkzeug-Zustand zurück."""
+        if self.current_tool in self._tool_click_state:
+            self._tool_click_state[self.current_tool] = []
+        self._panning = False
+        self._dragging_object_id = None
+        self._dragging_point_index = None
+        self._drag_start_pos_model = None
+        self._interaction_state = InteractionState.IDLE
+        if self.debug_enabled:
+            self._status(f"[reset] {reason}")
+        self.update()
+    
+    def _complete_tool_object(self, tool: str, clicks):
+        """Schließt ein Werkzeug-Objekt ab."""
+        obj_id = str(uuid.uuid4())
+        new_obj = DrawingObject(
+            id=obj_id,
+            kind=self.current_tool,
+            points=list(clicks)
+        )
+        self._push_undo_state()
+        self.objects.append(new_obj)
+        self.cache.invalidate_objects()
+        self._tool_click_state[self.current_tool] = []
+        self.current_tool = "select"
+        self.selected_object_id = obj_id
+        self.selection_changed.emit(new_obj)
+        self.update()
+    
+    # ------------------------------------------------------------------
+    # Event Handler
+    # ------------------------------------------------------------------
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        te = getattr(self, 'tool_engine', None)
+        if te is not None:
+            try:
+                if te.handle_mouse_press(event):
+                    return
+            except Exception:
+                pass
+        pos = event.position()
+        chart_rect = QRectF(30, 10, self.width() - 60, self.height() - 40)
+        if not chart_rect.contains(pos):
+            return
+        
+        btn = event.button()
+        
+        if btn == Qt.MouseButton.LeftButton:
+            self._handle_left_press(event)
+        elif btn == Qt.MouseButton.RightButton:
+            self._handle_right_press(event)
+        elif btn == Qt.MouseButton.MiddleButton:
+            self._panning = True
+            self._pan_start_x = pos.x()
+            self._visible_first_at_pan_start = self.visible_first_index
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+    
+    
+        te = getattr(self, 'tool_engine', None)
+    
+        if te is not None:
+    
+            try:
+    
+                if te.handle_mouse_release(event):
+    
+                    return
+    
+            except Exception:
+    
+                pass
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._panning = False
+            self._dragging_object_id = None
+            self._dragging_point_index = None
+            self._drag_start_pos_model = None
+            self._interaction_state = InteractionState.IDLE
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        elif event.button() == Qt.MouseButton.MiddleButton:
+            self._panning = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+    
+    
+        te = getattr(self, 'tool_engine', None)
+    
+        if te is not None:
+    
+            try:
+    
+                if te.handle_mouse_move(event):
+    
+                    return
+    
+            except Exception:
+    
+                pass
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        self._hover_pos = event.position()
+        
+        if self._panning:
+            dx = event.position().x() - self._pan_start_x
+            chart_rect = QRectF(30, 10, self.width() - 60, self.height() - 40)
+            if chart_rect.width() > 0 and self.candles:
+                frac = dx / chart_rect.width()
+                delta = int(frac * len(self.candles))
+                self.visible_first_index = int(clamp(
+                    self._visible_first_at_pan_start - delta,
+                    0, len(self.candles) - 1
+                ))
+                self.cache.invalidate_all()
+                self._update_view_state()
+                self.update()
+            return
+        
+        if self._dragging_object_id:
+            if self._dragging_point_index is not None:
+                self._drag_point_move(event)
+            else:
+                self._drag_object_move(event)
+            return
+        
+        self.update()
+    
+    def _drag_object_move(self, event: QMouseEvent) -> None:
+        """Bewegt ein ganzes Objekt."""
+        obj = next((o for o in self.objects if o.id == self._dragging_object_id), None)
+        if not obj or not self._drag_start_pos_model:
+            return
+        
+        t, p = self._model_pos_from_point(event.position())
+        dt = t - self._drag_start_pos_model.x()
+        dp = p - self._drag_start_pos_model.y()
+        
+        start_pts = self._drag_start_points or obj.points
+        obj.points = [(t0 + dt, p0 + dp) for t0, p0 in start_pts]
+        self.cache.invalidate_objects()
+        self.update()
+    
+    def _drag_point_move(self, event: QMouseEvent) -> None:
+        """Bewegt einen einzelnen Punkt."""
+        obj = next((o for o in self.objects if o.id == self._dragging_object_id), None)
+        if not obj or self._dragging_point_index is None:
+            return
+        
+        idx = self._dragging_point_index
+        
+        if idx < 0 and self._dragging_handle_role == 'channel_offset':
+            start = self._drag_start_mouse_pos_screen or event.position()
+            dx = event.position().x() - start.x()
+            dy = event.position().y() - start.y()
+            off0x, off0y = self._drag_start_channel_offset
+            obj.extra['channel_offset'] = (off0x + dx, off0y + dy)
+            self.cache.invalidate_objects()
+            self.update()
+            return
+        
+        if 0 <= idx < len(obj.points):
+            t, p = self._model_pos_from_point(event.position())
+            obj.points[idx] = (t, p)
+            self.cache.invalidate_objects()
+            self.update()
+    
+    def _handle_left_press(self, event: QMouseEvent) -> None:
+        """Behandelt linken Mausklick."""
+        pos = event.position()
+        
+        if self.current_tool == "select":
+            hit_obj, hit_idx = self._hit_test_handles(pos)
+            if not hit_obj:
+                hit_obj, hit_idx = self._hit_test(pos)
+            
+            self.selected_object_id = hit_obj.id if hit_obj else None
+            self.selection_changed.emit(hit_obj)
+            
+            if hit_obj and not hit_obj.locked:
+                self._dragging_object_id = hit_obj.id
+                self._dragging_point_index = hit_idx
+                t, p = self._model_pos_from_point(pos)
+                self._drag_start_pos_model = QPointF(t, p)
+                self._drag_start_points = hit_obj.points.copy()
+                
+                if hit_idx is not None and hit_idx < 0:
+                    self._dragging_handle_role = 'channel_offset'
+                    self._drag_start_mouse_pos_screen = QPointF(pos.x(), pos.y())
+                    self._drag_start_channel_offset = hit_obj.extra.get('channel_offset', (0.0, 10.0))
+                
+                self._interaction_state = InteractionState.MOVE_OBJECT
+            else:
+                self._dragging_object_id = None
+                self._select_candle(pos)
+            
+            self.update()
+            return
+        
+        if self.current_tool in self._tool_required_clicks:
+            t, p = self._model_pos_from_point(pos)
+            clicks = self._tool_click_state.get(self.current_tool, [])
+            clicks.append((t, p))
+            self._tool_click_state[self.current_tool] = clicks
+            
+            required = self._tool_required_clicks[self.current_tool]
+            if len(clicks) >= required:
+                self._complete_tool_object(self.current_tool, clicks)
+                self.reset_tool_state("tool complete")
+        
+        self.update()
+    
+    def _handle_right_press(self, event: QMouseEvent) -> None:
+        """Behandelt rechten Mausklick."""
+        if self.current_tool != "select":
+            self.reset_tool_state("RMB cancel")
+            self.current_tool = "select"
+            self._status("[tool] select")
+            return
+        
+        self._panning = True
+        self._pan_start_x = event.position().x()
+        self._visible_first_at_pan_start = self.visible_first_index
+        self._status("[pan] start")
+    
+    def _select_candle(self, pos: QPointF) -> None:
+        """Wählt die nächste Kerze aus."""
+        if not self.candles:
+            return
+        t = self._x_to_time(pos.x())
+        self.selected_candle_index = min(
+            range(len(self.candles)),
+            key=lambda i: abs(self.candles[i].timestamp - t)
+        )
+        self.update()
+    
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        """Doppelklick öffnet Properties-Dialog."""
+        try:
+            from ui.properties_dialog import PropertiesDialog
+        except ImportError:
+            self._status("PropertiesDialog nicht gefunden")
+            return
+            
+        pos = event.position()
+        chart_rect = QRectF(30, 10, self.width() - 60, self.height() - 40)
+        
+        if not chart_rect.contains(pos):
+            return
+        
+        # Objekt unter Maus finden
+        hit_obj, _ = self._hit_test(pos)
+        if hit_obj and not hit_obj.locked:
+            # Dialog öffnen
+            dialog = PropertiesDialog(hit_obj, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                # Änderungen übernehmen
+                hit_obj.width = dialog.breite_spin.value()
+                hit_obj.visible = dialog.sichtbar_cb.isChecked()
+                hit_obj.locked = dialog.locked_cb.isChecked()
+                
+                # Stil setzen
+                stil_text = dialog.stil_combo.currentText()
+                if stil_text == "Dashed":
+                    hit_obj.extra['style'] = Qt.PenStyle.DashLine
+                elif stil_text == "Dotted":
+                    hit_obj.extra['style'] = Qt.PenStyle.DotLine
+                else:
+                    hit_obj.extra['style'] = Qt.PenStyle.SolidLine
+                
+                # Neu zeichnen
+                self.cache.invalidate_objects()
+                self.update()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        """Behandelt Tastatur-Shortcuts."""
+        mod = event.modifiers()
+        key = event.key()
+        
+        if mod & Qt.KeyboardModifier.ControlModifier and key == Qt.Key_C:
+            self.copy_selected_objects()
+        elif mod & Qt.KeyboardModifier.ControlModifier and key == Qt.Key_V:
+            self.paste_objects()
+        elif key == Qt.Key_Escape:
+            self.reset_tool_state("ESC pressed")
+            self.current_tool = "select"
+            self.update()
+        elif key == Qt.Key_Delete:
+            self.delete_selected()
+        elif mod & Qt.KeyboardModifier.ControlModifier and key == Qt.Key_Z:
+            if mod & Qt.KeyboardModifier.ShiftModifier:
+                self.redo()
+            else:
+                self.undo()
+        else:
+            super().keyPressEvent(event)
+    
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        """Behandelt Mausrad für Zoom."""
+        if not self.candles:
+            return
+        
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        
+        factor = 0.9 if delta > 0 else 1.1
+        new_count = int(self.visible_count * factor)
+        new_count = int(clamp(new_count, 10, len(self.candles)))
+        
+        cursor_t = self._x_to_time(event.position().x())
+        old_first_t = self.candles[self.visible_first_index].timestamp
+        new_first_t = cursor_t - (cursor_t - old_first_t) * (new_count / self.visible_count)
+        
+        ts = self._candles_ts
+        i = bisect.bisect_left(ts, new_first_t)
+        if i <= 0:
+            self.visible_first_index = 0
+        elif i >= len(ts):
+            self.visible_first_index = len(ts) - 1
+        else:
+            self.visible_first_index = i if abs(ts[i] - new_first_t) < abs(ts[i-1] - new_first_t) else i-1
+        
+        self.visible_count = new_count
+        self.cache.invalidate_all()
+        self._update_view_state()
+        self.update()
+    
+    def resizeEvent(self, event):
+        """Behandelt Größenänderung."""
+        super().resizeEvent(event)
+        self.cache.invalidate_all()
+        QTimer.singleShot(50, self.update)
+    
+    # ------------------------------------------------------------------
+    # Drawing
+    # ------------------------------------------------------------------
+    def paintEvent(self, event):
+        """Zeichnet den Chart."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        
+        painter.fillRect(self.rect(), mk_color("#111111"))
+        
+        chart_rect = QRectF(30, 10, self.width() - 60, self.height() - 40)
+        painter.fillRect(chart_rect, mk_color("#202020"))
+        
+        self._draw_grid_cached(painter, chart_rect)
+        self._draw_candles_cached(painter, chart_rect)
+        
+        if self.wavebasis.wavetools.wave_animation_enabled:
+            self._draw_wave_background(painter, chart_rect)
+        
+        self._draw_objects_cached(painter, chart_rect)
+        
+        if self.wavebasis.wavetools.wave_animation_enabled:
+            self._draw_wave_overlays(painter, chart_rect)
+        
+        self._draw_selection_handles(painter, chart_rect)
+        self._draw_tool_preview(painter, chart_rect)
+        self._draw_next_subwaves_overlay(painter, chart_rect)
+        self._draw_axes(painter, chart_rect)
+    
+    def _draw_grid_cached(self, p: QPainter, rect: QRectF):
+        """Zeichnet Grid mit Cache."""
+        if not self.cache.grid_cache_valid:
+            w = max(1, int(rect.width()))
+            h = max(1, int(rect.height()))
+            
+            self.cache.grid_cache = QPixmap(w, h)
+            self.cache.grid_cache.fill(Qt.GlobalColor.transparent)
+            
+            cp = QPainter(self.cache.grid_cache)
+            cp.setPen(QPen(mk_color("#333333"), 1))
+            
+            for i in range(6):
+                x = i * w / 5.0
+                y = i * h / 5.0
+                cp.drawLine(int(x), 0, int(x), h)
+                cp.drawLine(0, int(y), w, int(y))
+            
+            cp.end()
+            self.cache.grid_cache_valid = True
+        
+        p.drawPixmap(rect.toRect(), self.cache.grid_cache)
+    
+    def _draw_candles_cached(self, p: QPainter, rect: QRectF):
+        """Zeichnet Candles mit Cache."""
+        if not self.candles:
+            return
+        
+        if not self.cache.candles_cache_valid:
+            w = max(1, int(rect.width()))
+            h = max(1, int(rect.height()))
+            
+            self.cache.candles_cache = QPixmap(w, h)
+            self.cache.candles_cache.fill(Qt.GlobalColor.transparent)
+            
+            cp = QPainter(self.cache.candles_cache)
+            
+            visible = self.candles[self.visible_first_index:self.visible_first_index + self.visible_count]
+            n = len(visible)
+            
+            if n > 0:
+                candle_w = w / n
+                bullish_pen = QPen(mk_color("#00FF00"), 1)
+                bearish_pen = QPen(mk_color("#FF0000"), 1)
+                
+                for i, c in enumerate(visible):
+                    x = i * candle_w
+                    x_center = x + candle_w * 0.5
+                    
+                    y_high = self._price_to_y(c.high) - rect.top()
+                    y_low = self._price_to_y(c.low) - rect.top()
+                    y_open = self._price_to_y(c.open) - rect.top()
+                    y_close = self._price_to_y(c.close) - rect.top()
+                    
+                    cp.setPen(bullish_pen if c.close >= c.open else bearish_pen)
+                    cp.drawLine(int(x_center), int(y_high), int(x_center), int(y_low))
+                    
+                    body_top = min(y_open, y_close)
+                    body_h = abs(y_close - y_open) or 1.0
+                    cp.drawRect(QRectF(x + candle_w*0.1, body_top, candle_w*0.8, body_h))
+            
+            cp.end()
+            self.cache.candles_cache_valid = True
+        
+        p.drawPixmap(rect.toRect(), self.cache.candles_cache)
+    
+    def _draw_objects_cached(self, p: QPainter, rect: QRectF):
+        """Zeichnet Objekte mit Cache."""
+        if not self.objects:
+            return
+        
+        if not self.cache.objects_cache_valid:
+            w = max(1, int(rect.width()))
+            h = max(1, int(rect.height()))
+            
+            self.cache.objects_cache = QPixmap(w, h)
+            self.cache.objects_cache.fill(Qt.GlobalColor.transparent)
+            
+            cp = QPainter(self.cache.objects_cache)
+            cp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            
+            class TempChart:
+                def __init__(self, parent, chart_rect):
+                    self.parent = parent
+                    self.rect = chart_rect
+                
+                def _time_to_x(self, t):
+                    return self.parent._time_to_x(t) - self.rect.left()
+                
+                def _price_to_y(self, p):
+                    return self.parent._price_to_y(p) - self.rect.top()
+                
+                def width(self):
+                    return self.rect.width()
+                
+                def height(self):
+                    return self.rect.height()
+            
+            temp = TempChart(self, rect)
+            
+            wt = self.wavebasis.wavetools
+            wave_enabled = wt.wave_animation_enabled
+            wt.wave_animation_enabled = False
+            
+            for obj in self.objects:
+                if obj.visible:
+                    self.wavebasis.draw_object(temp, cp, obj)
+            
+            wt.wave_animation_enabled = wave_enabled
+            cp.end()
+            self.cache.objects_cache_valid = True
+        
+        p.drawPixmap(rect.toRect(), self.cache.objects_cache)
+    
+    def _draw_wave_background(self, p: QPainter, rect: QRectF):
+        """Zeichnet Wave-Hintergrund."""
+        self.wavebasis.wavetools.draw_wave_background(p, rect)
+    
+    def _draw_wave_overlays(self, p: QPainter, rect: QRectF):
+        """Zeichnet Wave-Overlays live."""
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        
+        for obj in self.objects:
+            if not obj.visible or len(obj.points) < 2:
+                continue
+            
+            if obj.kind.startswith("ew_"):
+                self.wavebasis._add_wave_effect(self, p, obj)
+            elif obj.kind == "line":
+                t1, p1 = obj.points[0]
+                t2, p2 = obj.points[1]
+                x1, y1 = self._time_to_x(t1), self._price_to_y(p1)
+                x2, y2 = self._time_to_x(t2), self._price_to_y(p2)
+                self.wavebasis.wavetools.draw_wave_along_line(p, x1, y1, x2, y2)
+        
+        p.restore()
+    
+    def _draw_selection_handles(self, p: QPainter, rect: QRectF):
+        """Zeichnet Edit-Handles für selektiertes Objekt."""
+        if not self.selected_object_id:
+            return
+        
+        obj = next((o for o in self.objects if o.id == self.selected_object_id), None)
+        if not obj or not obj.visible or obj.locked:
+            return
+        
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QPen(mk_color("#FFFF00", 220), 1))
+        p.setBrush(mk_color("#111111", 200))
+        
+        r = self._handle_hit_radius
+        for _, pos in self._iter_object_handles(obj):
+            p.drawRect(QRectF(pos.x() - r, pos.y() - r, r*2, r*2))
+        
+        p.restore()
+    
+    def _draw_tool_preview(self, p: QPainter, rect: QRectF):
+        """Zeichnet Werkzeug-Vorschau."""
+        if self.current_tool not in self._tool_required_clicks or not self._hover_pos:
+            return
+        
+        clicks = self._tool_click_state.get(self.current_tool, [])
+        if not clicks:
+            return
+        
+        t_hover, p_hover = self._model_pos_from_point(self._hover_pos)
+        pts = list(clicks) + [(t_hover, p_hover)]
+        
+        if len(pts) < 2:
+            return
+        
+        p.setPen(QPen(mk_color("#FFFFFF", 120), 1, Qt.PenStyle.DashLine))
+        
+        if self.current_tool.startswith("ew_"):
+            screen_pts = [QPointF(self._time_to_x(t), self._price_to_y(p)) for t, p in pts]
+            for i in range(len(screen_pts) - 1):
+                p.drawLine(screen_pts[i], screen_pts[i+1])
+        else:
+            t_last, p_last = pts[-2]
+            x0, y0 = self._time_to_x(t_last), self._price_to_y(p_last)
+            x1, y1 = self._time_to_x(t_hover), self._price_to_y(p_hover)
+            p.drawLine(int(x0), int(y0), int(x1), int(y1))
+    
+    def _draw_next_subwaves_overlay(self, p: QPainter, rect: QRectF):
+        """Zeichnet Next Subwaves Overlay."""
+        if not self._next_subwaves_overlay:
+            return
+        
+        targets = self._next_subwaves_overlay.get("targets", [])
+        if not targets:
+            return
+        
+        p.setPen(QPen(QColor(0, 160, 0, 180), 2))
+        p.setBrush(QColor(0, 160, 0, 60))
+        
+        for lo, hi in targets:
+            y1 = self._price_to_y(float(lo))
+            y2 = self._price_to_y(float(hi))
+            top = min(y1, y2)
+            h = abs(y2 - y1)
+            p.drawRoundedRect(QRectF(rect.left(), top, rect.width(), h), 6, 6)
+    
+    def _draw_axes(self, p: QPainter, rect: QRectF):
+        """Zeichnet Zeit- und Preisachsen."""
+        if not self.candles:
+            return
+        
+        p.setPen(QPen(mk_color("#CCCCCC"), 1))
+        font = QFont()
+        font.setPointSize(8)
+        p.setFont(font)
+        
+        for i in range(4):
+            idx = int(self.visible_first_index + i * (self.visible_count - 1) / 3)
+            idx = int(clamp(idx, 0, len(self.candles) - 1))
+            c = self.candles[idx]
+            x = self._time_to_x(c.timestamp)
+            dt = datetime.fromtimestamp(c.timestamp, tz=timezone.utc)
+            p.drawText(int(x) - 10, int(rect.bottom()) + 12, dt.strftime("%m-%d %H:%M"))
+        
+        for j in range(4):
+            price = self._vis_low + j * (self._vis_high - self._vis_low) / 3.0
+            y = self._price_to_y(price)
+            p.drawText(int(rect.left()) - 45, int(y) + 3, f"{price:.4f}")
+    
+    # ------------------------------------------------------------------
+    # Wave Animation Timer
+    # ------------------------------------------------------------------
+    def _on_wave_repaint_tick(self):
+        """Timer-Callback für Wave-Animation."""
+        if self.wavebasis.wavetools.wave_animation_enabled:
+            wave_rect = QRectF(30, self.height() * 0.3, self.width() - 60, self.height() * 0.4)
+            self.update(wave_rect.toRect())
+    
+    def get_wavetools(self) -> WaveTools:
+        """Gibt WaveTools-Instanz zurück."""
+        return self.wavebasis.wavetools
+    
+    def toggle_wave_animation(self, enabled: bool):
+        """Schaltet Wave-Animation ein/aus."""
+        self.wavebasis.wavetools.wave_animation_enabled = enabled
+        if enabled:
+            if not self._wave_repaint_timer.isActive():
+                self._wave_repaint_timer.start()
+        else:
+            if self._wave_repaint_timer.isActive():
+                self._wave_repaint_timer.stop()
+        self.update()
+    
+    def set_wave_speed(self, speed: float):
+        """Setzt Wave-Geschwindigkeit."""
+        self.wavebasis.wavetools.wave_speed = speed
+    
+    def set_wave_intensity(self, intensity: float):
+        """Setzt Wave-Intensität."""
+        self.wavebasis.wavetools.wave_intensity = intensity
+    
+    # ------------------------------------------------------------------
+    # Zoom & Navigation
+    # ------------------------------------------------------------------
+    def zoom_to_lower_timeframe_for_selected_candle(self):
+        """Zoomt zu tieferem Timeframe für selektierte Kerze."""
+        lower_tf = self._get_lower_timeframe(self.timeframe)
+        if not lower_tf or not self.candles or self.selected_candle_index is None:
+            return
+        
+        base_c = self.candles[self.selected_candle_index]
+        tf_sec = self._get_timeframe_seconds(self.timeframe)
+        t_start = base_c.timestamp - tf_sec * 0.5
+        t_end = base_c.timestamp + tf_sec * 0.5
+        
+        self.timeframe = lower_tf
+        self.load_candles_for_range(lower_tf, t_start, t_end, reason="tf zoom")
+        self.selected_candle_index = None
+        self.update()
+    
+    def _set_view_time_window(self, t_start: float, t_end: float, pad_left: int = 5, pad_right: int = 5) -> None:
+        """Setzt das sichtbare Zeitfenster."""
+        if not self.candles:
+            return
+        if t_end < t_start:
+            t_start, t_end = t_end, t_start
+        
+        ts = self._candles_ts
+        i0 = bisect.bisect_left(ts, t_start)
+        i1 = bisect.bisect_right(ts, t_end) - 1
+        
+        i0 = int(clamp(i0, 0, len(self.candles) - 1))
+        i1 = int(clamp(i1, 0, len(self.candles) - 1))
+        if i1 < i0:
+            i0, i1 = i1, i0
+        
+        first = max(0, i0 - pad_left)
+        last = min(len(self.candles) - 1, i1 + pad_right)
+        self.visible_first_index = first
+        self.visible_count = max(10, last - first + 1)
+        self._update_view_state()
+    
+    def _get_visible_time_window(self) -> Tuple[float, float]:
+        """Gibt das sichtbare Zeitfenster zurück."""
+        if not self.candles:
+            return (0.0, 0.0)
+        i0 = int(clamp(self.visible_first_index, 0, len(self.candles) - 1))
+        i1 = int(clamp(i0 + self.visible_count - 1, 0, len(self.candles) - 1))
+        return (self.candles[i0].timestamp, self.candles[i1].timestamp)
+    
+    # ------------------------------------------------------------------
+    # Undo/Redo
+    # ------------------------------------------------------------------
+    def _push_undo_state(self):
+        """Speichert aktuellen Zustand für Undo."""
+        state = {
+            "objects": [
+                {
+                    "id": o.id, "kind": o.kind, "points": o.points.copy(),
+                    "color": o.color, "width": o.width, "alpha": o.alpha,
+                    "visible": o.visible, "locked": o.locked, "extra": o.extra.copy()
+                } for o in self.objects
+            ],
+            "selected_object_id": self.selected_object_id
+        }
+        self._undo_stack.append(state)
+        if len(self._undo_stack) > self._max_undo_states:
+            self._undo_stack = self._undo_stack[-self._max_undo_states:]
+        self._redo_stack.clear()
+    
+    def _apply_state(self, state):
+        """Stellt einen Zustand wieder her."""
+        self.objects = []
+        for od in state["objects"]:
+            self.objects.append(DrawingObject(**od))
+        self.selected_object_id = state.get("selected_object_id")
+        self.cache.invalidate_objects()
+        self.update()
+    
+    def undo(self):
+        """Macht letzte Aktion rückgängig."""
+        if not self._undo_stack:
+            self._status("[undo] nothing to undo")
+            return
+        try:
+            self._redo_stack.append({
+                "objects": [
+                    {
+                        "id": o.id, "kind": o.kind, "points": o.points.copy(),
+                        "color": o.color, "width": o.width, "alpha": o.alpha,
+                        "visible": o.visible, "locked": o.locked, "extra": o.extra.copy()
+                    } for o in self.objects
+                ],
+                "selected_object_id": self.selected_object_id
+            })
+            state = self._undo_stack.pop()
+            self._apply_state(state)
+        except Exception as e:
+            self._status(f"[undo] error: {e}")
+    
+    def redo(self):
+        """Stellt rückgängig gemachte Aktion wieder her."""
+        if not self._redo_stack:
+            self._status("[redo] nothing to redo")
+            return
+        try:
+            self._push_undo_state()
+            state = self._redo_stack.pop()
+            self._apply_state(state)
+        except Exception as e:
+            self._status(f"[redo] error: {e}")
+
+    def _migrate_points_to_model(self, pts: List[Tuple[float, float]], obj_dict: Dict[str, Any]) -> List[Tuple[float, float]]:
+        """Migriert Punkte von Bildschirm- zu Modell-Koordinaten."""
+        if not pts:
+            return pts
+        
+        point_space = obj_dict.get("point_space")
+        if point_space == "screen":
+            return [(self._x_to_time(x), self._y_to_price(y)) for (x, y) in pts]
+        
+        xs = [p[0] for p in pts]
+        if max(xs) < 1e8:
+            return [(self._x_to_time(x), self._y_to_price(y)) for (x, y) in pts]
+        
+        return pts
+    
+    # ------------------------------------------------------------------
+    # Serialisierung
+    # ------------------------------------------------------------------
+    def to_dict(self) -> Dict[str, Any]:
+        """Konvertiert Chart in Dictionary für Speicherung."""
+        return {
+            "timeframe": self.timeframe,
+            "symbol": self.symbol,
+            "wavetools": {
+                "wave_enabled": bool(self.wavebasis.wavetools.wave_animation_enabled),
+                "wave_speed": float(self.wavebasis.wavetools.wave_speed),
+                "wave_intensity": float(self.wavebasis.wavetools.wave_intensity),
+                "wave_color": [
+                    int(self.wavebasis.wavetools.wave_color.red()),
+                    int(self.wavebasis.wavetools.wave_color.green()),
+                    int(self.wavebasis.wavetools.wave_color.blue()),
+                    int(self.wavebasis.wavetools.wave_color.alpha()),
+                ],
+            },
+            "view": {
+                "visible_first_index": int(self.visible_first_index),
+                "visible_count": int(self.visible_count),
+                "padding_top": float(self.padding_top),
+                "padding_bottom": float(self.padding_bottom),
+            },
+            "objects": [
+                {
+                    "id": o.id,
+                    "kind": o.kind,
+                    "point_space": "model",
+                    "points": o.points,
+                    "color": o.color,
+                    "width": o.width,
+                    "alpha": o.alpha,
+                    "visible": o.visible,
+                    "locked": o.locked,
+                    "extra": o.extra,
+                }
+                for o in self.objects
+            ],
+        }
+    
+    def from_dict(self, data: Dict[str, Any]) -> None:
+        """Stellt Chart aus Dictionary wieder her."""
+        self.timeframe = data.get("timeframe", self.timeframe)
+        self.symbol = data.get("symbol", self.symbol)
+        
+        wt_data = data.get("wavetools") or {}
+        wt = self.wavebasis.wavetools
+        wt.wave_animation_enabled = bool(wt_data.get("wave_enabled", wt.wave_animation_enabled))
+        wt.wave_speed = float(wt_data.get("wave_speed", wt.wave_speed))
+        wt.wave_intensity = float(wt_data.get("wave_intensity", wt.wave_intensity))
+        
+        col = wt_data.get("wave_color")
+        if isinstance(col, (list, tuple)) and len(col) == 4:
+            wt.wave_color = QColor(int(col[0]), int(col[1]), int(col[2]), int(col[3]))
+        
+        view = data.get("view") or {}
+        desired_first = int(view.get("visible_first_index", self.visible_first_index))
+        desired_count = int(view.get("visible_count", self.visible_count))
+        desired_pad_top = float(view.get("padding_top", self.padding_top))
+        desired_pad_bot = float(view.get("padding_bottom", self.padding_bottom))
+        
+        self.objects = []
+        for od in data.get("objects", []):
+            pts_raw = [tuple(p) for p in od.get("points", [])]
+            pts = self._migrate_points_to_model(pts_raw, od)
+            obj = DrawingObject(
+                id=od.get("id", str(uuid.uuid4())),
+                kind=od.get("kind", "line"),
+                points=pts,
+                color=od.get("color", "#FFFFFF"),
+                width=od.get("width", 1.0),
+                alpha=od.get("alpha", 255),
+                visible=od.get("visible", True),
+                locked=od.get("locked", False),
+                extra=od.get("extra", {}),
+            )
+            self.objects.append(obj)
+        
+        self._tool_click_state.clear()
+        self.selected_object_id = None
+        self.selected_candle_index = None
+        self.cache.invalidate_all()
+        
+        self.load_candles_for_range(self.timeframe, reason="load project")
+        
+        n = len(self.candles)
+        if n > 0:
+            self.padding_top = max(0.0, min(0.45, desired_pad_top))
+            self.padding_bottom = max(0.0, min(0.45, desired_pad_bot))
+            desired_count = max(1, min(desired_count, n))
+            desired_first = max(0, min(desired_first, n - 1))
+            if desired_first + desired_count > n:
+                desired_first = max(0, n - desired_count)
+            self.visible_first_index = int(desired_first)
+            self.visible_count = int(desired_count)
+            self._update_view_state()
+        
+        self.update()
+    
+    # ------------------------------------------------------------------
+    # Next Subwaves Overlay
+    # ------------------------------------------------------------------
+    def set_next_subwaves_overlay(self, payload: Dict[str, Any], locked: bool = False):
+        """Setzt Next Subwaves Overlay."""
+        self._next_subwaves_overlay = payload
+        self._next_subwaves_locked = locked
+        self.update()
+    
+    def clear_next_subwaves_overlay(self):
+        """Löscht Next Subwaves Overlay."""
+        if not self._next_subwaves_locked:
+            self._next_subwaves_overlay = None
+            self.update()
+    
+    def unlock_next_subwaves_overlay(self):
+        """Entsperrt Next Subwaves Overlay."""
+        self._next_subwaves_locked = False
+        self._next_subwaves_overlay = None
+        self.update()
+    
+    # ------------------------------------------------------------------
+    # Status
+    # ------------------------------------------------------------------
+    def set_status_callback(self, cb):
+        """Setzt Callback für Status-Nachrichten."""
+        self._status_cb = cb
+    
+    def _status(self, msg: str):
+        """Sendet Status-Nachricht."""
+        if self._status_cb:
+            try:
+                self._status_cb(msg)
+            except Exception:
+                pass
+    
+    def sizeHint(self) -> QSize:
+        """Empfohlene Größe."""
+        return QSize(800, 600)
+
+    def load_capital_data(self, symbol: str, provider):
+        """Lädt echte Daten von Capital.com"""
+        try:
+            self.set_status(f"📡 Lade {symbol} von Capital.com...")
+            
+            # Historische Daten holen
+            df = provider.get_historical_data(symbol, "DAY", days=2000, max_points=2000)
+            
+            if df is not None and not df.empty:
+                # DataFrame in Candle-Liste konvertieren
+                candles = []
+                for idx, row in df.iterrows():
+                    candle = Candle(
+                        timestamp=idx.timestamp(),
+                        open=row['open'],
+                        high=row['high'],
+                        low=row['low'],
+                        close=row['close']
+                    )
+                    candles.append(candle)
+                
+                self.candles = candles
+                self._candles_ts = [c.timestamp for c in candles]
+                self.symbol = symbol
+                self.visible_first_index = 0
+                self.visible_count = min(2000, len(candles))
+                self._update_view_state()
+                self.cache.invalidate_all()
+                self.update()
+                self.set_status(f"✅ {symbol} geladen ({len(candles)} Kerzen)")
+            else:
+                self.set_status(f"❌ Keine Daten für {symbol}")
+                
+        except Exception as e:
+            self.set_status(f"❌ Fehler: {str(e)}")
+
+
+# =========================
+# ToolEngine (Selection/Handles/DD) — injected by patch_tool_engine.py
+# =========================
+import math
+from dataclasses import dataclass
+from typing import Optional, Any, List, Tuple, Dict
+
+@dataclass
+class _Hit:
+    obj: Any
+    hit_type: str            # "handle" | "body"
+    handle_id: Optional[str] # "p0" | "p1" | "mid" | "ch_offset" | None
+    dist2: float
+
+@dataclass
+class _DragCtx:
+    obj: Any
+    mode: str                # "handle" | "object"
+    handle_id: Optional[str]
+    start_mouse: Tuple[float, float]
+    start_points: List[Tuple[float, float]]
+    start_extra: Dict[str, Any]
+
+class ToolEngine:
+    """
+    Minimal, non-invasive ToolEngine:
+    - click select objects
+    - draw handles for selected object
+    - drag object (body) or drag handles
+    Supported kinds:
+      - line-ish: "line", "hline", "vline", "trendline" (any with >=2 points)
+      - channel: kind == "channel" with extra["channel_offset"] (float or (x,y) tuple)
+    Falls back safely if app uses different names.
+    """
+    def __init__(self, view: Any) -> None:
+        self.v = view
+        self.selected_id: Optional[str] = None
+        self.drag: Optional[_DragCtx] = None
+        self.handle_radius_px = 7.0
+        self.body_radius_px = 6.0
+
+    # ---------- helpers ----------
+    def _objects(self) -> List[Any]:
+        v = self.v
+        for name in ("drawing_objects", "objects", "tool_objects", "draw_objects"):
+            if hasattr(v, name):
+                lst = getattr(v, name)
+                if isinstance(lst, list):
+                    return lst
+        # common pattern: v.chart.objects etc.
+        if hasattr(v, "chart") and hasattr(v.chart, "objects") and isinstance(v.chart.objects, list):
+            return v.chart.objects
+        return []
+
+    def _get_id(self, obj: Any) -> Optional[str]:
+        for k in ("id", "uuid", "obj_id"):
+            if hasattr(obj, k):
+                val = getattr(obj, k)
+                if isinstance(val, str):
+                    return val
+        # sometimes stored in dict
+        if isinstance(obj, dict) and "id" in obj:
+            return obj["id"]
+        return None
+
+    def _get_kind(self, obj: Any) -> str:
+        if isinstance(obj, dict):
+            return str(obj.get("kind") or obj.get("type") or "")
+        for k in ("kind", "type"):
+            if hasattr(obj, k):
+                return str(getattr(obj, k))
+        return ""
+
+    def _get_points(self, obj: Any) -> List[Tuple[float, float]]:
+        if isinstance(obj, dict):
+            pts = obj.get("points") or []
+        else:
+            pts = getattr(obj, "points", []) or []
+        out = []
+        for p in pts:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                out.append((float(p[0]), float(p[1])))
+        return out
+
+    def _set_points(self, obj: Any, pts: List[Tuple[float,float]]) -> None:
+        if isinstance(obj, dict):
+            obj["points"] = [(float(x), float(y)) for x,y in pts]
+        else:
+            setattr(obj, "points", [(float(x), float(y)) for x,y in pts])
+
+    def _get_extra(self, obj: Any) -> Dict[str, Any]:
+        if isinstance(obj, dict):
+            ex = obj.get("extra") or {}
+        else:
+            ex = getattr(obj, "extra", {}) or {}
+        if not isinstance(ex, dict):
+            ex = {}
+        return ex
+
+    def _set_extra(self, obj: Any, extra: Dict[str, Any]) -> None:
+        if isinstance(obj, dict):
+            obj["extra"] = extra
+        else:
+            setattr(obj, "extra", extra)
+
+    def _is_visible(self, obj: Any) -> bool:
+        # best-effort visibility/locked flags
+        if isinstance(obj, dict):
+            if obj.get("visible") is False:
+                return False
+        else:
+            if hasattr(obj, "visible") and getattr(obj, "visible") is False:
+                return False
+        # timeframe visibility rules: if you have them, you likely hide in draw already;
+        # for now we don't second-guess it.
+        return True
+
+    def _is_locked(self, obj: Any) -> bool:
+        if isinstance(obj, dict):
+            return bool(obj.get("locked", False))
+        return bool(getattr(obj, "locked", False))
+
+    def _screen_pos(self, event) -> Tuple[float,float]:
+        # QMouseEvent: position() in Qt6 (QPointF), pos() in Qt5
+        if hasattr(event, "position"):
+            p = event.position()
+            return float(p.x()), float(p.y())
+        p = event.pos()
+        return float(p.x()), float(p.y())
+
+    def _world_to_screen(self, x: float, y: float) -> Tuple[float,float]:
+        v = self.v
+        for fn in ("world_to_screen", "_world_to_screen", "chart_to_screen", "_chart_to_screen"):
+            if hasattr(v, fn):
+                f = getattr(v, fn)
+                try:
+                    q = f((x,y))
+                    # allow QPointF/QPoint
+                    if hasattr(q, "x") and hasattr(q, "y"):
+                        return float(q.x()), float(q.y())
+                    if isinstance(q, (list, tuple)) and len(q) >= 2:
+                        return float(q[0]), float(q[1])
+                except Exception:
+                    try:
+                        q = f(x, y)
+                        if hasattr(q, "x") and hasattr(q, "y"):
+                            return float(q.x()), float(q.y())
+                        if isinstance(q, (list, tuple)) and len(q) >= 2:
+                            return float(q[0]), float(q[1])
+                    except Exception:
+                        pass
+        # fallback: identity
+        return float(x), float(y)
+
+    def _screen_to_world(self, sx: float, sy: float) -> Tuple[float,float]:
+        v = self.v
+        for fn in ("screen_to_world", "_screen_to_world", "screen_to_chart", "_screen_to_chart"):
+            if hasattr(v, fn):
+                f = getattr(v, fn)
+                try:
+                    q = f((sx,sy))
+                    if hasattr(q, "x") and hasattr(q, "y"):
+                        return float(q.x()), float(q.y())
+                    if isinstance(q, (list, tuple)) and len(q) >= 2:
+                        return float(q[0]), float(q[1])
+                except Exception:
+                    try:
+                        q = f(sx, sy)
+                        if hasattr(q, "x") and hasattr(q, "y"):
+                            return float(q.x()), float(q.y())
+                        if isinstance(q, (list, tuple)) and len(q) >= 2:
+                            return float(q[0]), float(q[1])
+                    except Exception:
+                        pass
+        return float(sx), float(sy)
+
+    def _dist2(self, ax: float, ay: float, bx: float, by: float) -> float:
+        dx = ax - bx
+        dy = ay - by
+        return dx*dx + dy*dy
+
+    def _seg_dist2(self, px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+        # squared distance point->segment
+        vx, vy = bx-ax, by-ay
+        wx, wy = px-ax, py-ay
+        vv = vx*vx + vy*vy
+        if vv <= 1e-12:
+            return self._dist2(px,py,ax,ay)
+        t = (wx*vx + wy*vy) / vv
+        t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+        cx, cy = ax + t*vx, ay + t*vy
+        return self._dist2(px,py,cx,cy)
+
+    def _line_norm(self, ax: float, ay: float, bx: float, by: float) -> Tuple[float,float]:
+        dx, dy = bx-ax, by-ay
+        ln = math.hypot(dx, dy)
+        if ln <= 1e-12:
+            return 0.0, 0.0
+        dx, dy = dx/ln, dy/ln
+        # perpendicular
+        return -dy, dx
+
+    # ---------- handles ----------
+    def _handles_for(self, obj: Any) -> List[Tuple[str, Tuple[float,float]]]:
+        kind = self._get_kind(obj).lower()
+        pts = self._get_points(obj)
+        handles: List[Tuple[str, Tuple[float,float]]] = []
+        if len(pts) >= 2:
+            handles.append(("p0", pts[0]))
+            handles.append(("p1", pts[1]))
+            mid = ((pts[0][0]+pts[1][0])/2.0, (pts[0][1]+pts[1][1])/2.0)
+            handles.append(("mid", mid))
+        if kind == "channel" and len(pts) >= 2:
+            ex = self._get_extra(obj)
+            off = ex.get("channel_offset", 10.0)
+            # accept tuple offset (0,10) -> use its length as scalar
+            if isinstance(off, (list, tuple)) and len(off) >= 2:
+                try:
+                    off = float(off[1])
+                except Exception:
+                    off = 10.0
+            try:
+                off = float(off)
+            except Exception:
+                off = 10.0
+            n = self._line_norm(pts[0][0], pts[0][1], pts[1][0], pts[1][1])
+            ch = (mid[0] + n[0]*off, mid[1] + n[1]*off)
+            handles.append(("ch_offset", ch))
+        return handles
+
+    def _hit_test(self, sx: float, sy: float) -> Optional[_Hit]:
+        best: Optional[_Hit] = None
+        rr_h = self.handle_radius_px * self.handle_radius_px
+        rr_b = self.body_radius_px * self.body_radius_px
+
+        # z-order best-effort: higher z later wins; if absent, list order
+        objs = [o for o in self._objects() if self._is_visible(o) and not self._is_locked(o)]
+        def z_of(o: Any) -> int:
+            if isinstance(o, dict):
+                return int(o.get("z", 0))
+            return int(getattr(o, "z", 0) or 0)
+        objs.sort(key=z_of, reverse=True)
+
+        # 1) handles
+        for obj in objs:
+            for hid, (wx,wy) in self._handles_for(obj):
+                hx, hy = self._world_to_screen(wx, wy)
+                d2 = self._dist2(sx, sy, hx, hy)
+                if d2 <= rr_h and (best is None or d2 < best.dist2):
+                    best = _Hit(obj=obj, hit_type="handle", handle_id=hid, dist2=d2)
+
+        if best is not None:
+            return best
+
+        # 2) body
+        for obj in objs:
+            pts = self._get_points(obj)
+            if len(pts) >= 2:
+                a = self._world_to_screen(*pts[0])
+                b = self._world_to_screen(*pts[1])
+                d2 = self._seg_dist2(sx, sy, a[0], a[1], b[0], b[1])
+                if d2 <= rr_b and (best is None or d2 < best.dist2):
+                    best = _Hit(obj=obj, hit_type="body", handle_id=None, dist2=d2)
+        return best
+
+    def _set_selected(self, obj: Optional[Any]) -> None:
+        self.selected_id = self._get_id(obj) if obj is not None else None
+        # if view has a selection signal or property, set best-effort
+        if hasattr(self.v, "selection_changed"):
+            try:
+                self.v.selection_changed.emit(obj)
+            except Exception:
+                pass
+
+    def _selected_obj(self) -> Optional[Any]:
+        if not self.selected_id:
+            return None
+        for obj in self._objects():
+            if self._get_id(obj) == self.selected_id:
+                return obj
+        return None
+
+    # ---------- public hooks ----------
+    def handle_mouse_press(self, event) -> bool:
+        sx, sy = self._screen_pos(event)
+        hit = self._hit_test(sx, sy)
+        if not hit:
+            # click on empty space -> deselect
+            self._set_selected(None)
+            self.drag = None
+            return False
+
+        obj = hit.obj
+        self._set_selected(obj)
+
+        pts = self._get_points(obj)
+        ex = dict(self._get_extra(obj))
+
+        if hit.hit_type == "handle":
+            self.drag = _DragCtx(obj=obj, mode="handle", handle_id=hit.handle_id,
+                                start_mouse=(sx,sy), start_points=list(pts), start_extra=ex)
+        else:
+            self.drag = _DragCtx(obj=obj, mode="object", handle_id=None,
+                                start_mouse=(sx,sy), start_points=list(pts), start_extra=ex)
+
+        # request repaint
+        try:
+            self.v.update()
+        except Exception:
+            pass
+        return True
+
+    def handle_mouse_move(self, event) -> bool:
+        if not self.drag:
+            return False
+        sx, sy = self._screen_pos(event)
+        dsx, dsy = sx - self.drag.start_mouse[0], sy - self.drag.start_mouse[1]
+        # convert delta to world delta
+        w0 = self._screen_to_world(0.0, 0.0)
+        w1 = self._screen_to_world(dsx, dsy)
+        dxw, dyw = (w1[0]-w0[0], w1[1]-w0[1])
+
+        obj = self.drag.obj
+        pts0 = list(self.drag.start_points)
+        ex0 = dict(self.drag.start_extra)
+
+        if self.drag.mode == "object":
+            pts1 = [(x+dxw, y+dyw) for (x,y) in pts0]
+            self._set_points(obj, pts1)
+        else:
+            hid = self.drag.handle_id
+            if hid == "p0" and len(pts0) >= 2:
+                pts0[0] = (pts0[0][0]+dxw, pts0[0][1]+dyw)
+                self._set_points(obj, pts0)
+            elif hid == "p1" and len(pts0) >= 2:
+                pts0[1] = (pts0[1][0]+dxw, pts0[1][1]+dyw)
+                self._set_points(obj, pts0)
+            elif hid == "mid" and len(pts0) >= 2:
+                pts1 = [(x+dxw, y+dyw) for (x,y) in pts0]
+                self._set_points(obj, pts1)
+            elif hid == "ch_offset" and len(pts0) >= 2:
+                # project delta onto normal
+                n = self._line_norm(pts0[0][0], pts0[0][1], pts0[1][0], pts0[1][1])
+                delta_off = dxw*n[0] + dyw*n[1]
+                off = ex0.get("channel_offset", (0.0, 10.0))
+                if isinstance(off, (list, tuple)) and len(off) >= 2:
+                    try:
+                        off = float(off[1])
+                    except Exception:
+                        off = 10.0
+                try:
+                    off = float(off)
+                except Exception:
+                    off = 10.0
+                off_new = off + float(delta_off)
+                ex0["channel_offset"] = (0.0, float(off_new))
+                self._set_extra(obj, ex0)
+
+        try:
+            self.v.update()
+        except Exception:
+            pass
+        return True
+
+    def handle_mouse_release(self, event) -> bool:
+        if not self.drag:
+            return False
+        self.drag = None
+        try:
+            self.v.update()
+        except Exception:
+            pass
+        return True
+
+    def draw_overlays(self, painter) -> None:
+        obj = self._selected_obj()
+        if obj is None:
+            return
+        try:
+            from PyQt6.QtCore import QPointF
+            from PyQt6.QtGui import QPen
+        except Exception:
+            # if PyQt6 import fails, silently skip
+            return
+
+        # draw handles
+        handles = self._handles_for(obj)
+        if not handles:
+            return
+
+        pen = QPen()
+        pen.setWidth(1)
+        painter.save()
+        try:
+            painter.setPen(pen)
+            # no brush set explicitly: keep your style
+            for hid, (wx,wy) in handles:
+                sx, sy = self._world_to_screen(wx, wy)
+                r = self.handle_radius_px
+                painter.drawEllipse(QPointF(sx, sy), r, r)
+        finally:
+            painter.restore()
+
+
+        # ToolEngine overlays (selection handles)
+        te = getattr(self, 'tool_engine', None)
+        if te is not None:
+            try:
+                te.draw_overlays(painter)
+            except Exception:
+                pass

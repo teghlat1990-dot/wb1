@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>EW Icons Preview</title>
+<style>
+  body { background: #131722; color: #d1d4dc; font-family: sans-serif; padding: 30px; }
+  h1 { color: #fff; font-size: 18px; margin-bottom: 20px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 16px; }
+  .card {
+    background: #1e222d;
+    border-radius: 6px;
+    padding: 12px 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    min-width: 100px;
+  }
+  .card:hover { background: #2a2e39; }
+  .label { font-size: 11px; color: #9ca3b0; }
+  .filename { font-size: 9px; color: #555; }
+  img { width: 54px; height: 30px; }
+  .separator { width: 100%; height: 1px; background: #363a45; margin: 16px 0; }
+  h2 { color: #9ca3b0; font-size: 13px; font-weight: normal; margin: 0; }
+</style>
+</head>
+<body>
+<h1>⚡ WaveBasis Pro – EW Icons</h1>
+
+<div class="grid">
+  <div class="card">
+    <img src="ew_main.svg">
+    <div class="label">EW (Main Button)</div>
+    <div class="filename">ew_main.svg</div>
+  </div>
+</div>
+
+<div class="separator"></div>
+<h2>Impulse Patterns</h2>
+<div class="grid" style="margin-top:12px">
+  <div class="card">
+    <img src="ew_impulse.svg">
+    <div class="label">Impulse (1-2-3-4-5)</div>
+    <div class="filename">ew_impulse.svg</div>
+  </div>
+  <div class="card">
+    <img src="ew_ld.svg">
+    <div class="label">Leading Diagonal</div>
+    <div class="filename">ew_ld.svg</div>
+  </div>
+  <div class="card">
+    <img src="ew_ed.svg">
+    <div class="label">Ending Diagonal</div>
+    <div class="filename">ew_ed.svg</div>
+  </div>
+</div>
+
+<div class="separator"></div>
+<h2>Corrective Patterns</h2>
+<div class="grid" style="margin-top:12px">
+  <div class="card">
+    <img src="ew_abc.svg">
+    <div class="label">ABC Correction</div>
+    <div class="filename">ew_abc.svg</div>
+  </div>
+  <div class="card">
+    <img src="ew_wxy.svg">
+    <div class="label">WXY (Komplex)</div>
+    <div class="filename">ew_wxy.svg</div>
+  </div>
+  <div class="card">
+    <img src="ew_wxyxz.svg">
+    <div class="label">WXYXZ</div>
+    <div class="filename">ew_wxyxz.svg</div>
+  </div>
+  <div class="card">
+    <img src="ew_triangle.svg">
+    <div class="label">Triangle</div>
+    <div class="filename">ew_triangle.svg</div>
+  </div>
+</div>
+
+<div class="separator"></div>
+<p style="font-size:11px;color:#555;">
+  Alle SVGs in den <code>icons/</code>-Ordner (neben toolbar.py) legen.<br>
+  Toolbar lädt sie automatisch via <code>_load_svg()</code>.
+</p>
+</body>
+</html>

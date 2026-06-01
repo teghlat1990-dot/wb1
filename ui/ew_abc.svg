@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 54 30" width="54" height="30">
+  <!-- ABC: A down, B up, C down -->
+  <!-- Wave A: down -->
+  <polyline points="5,6 18,22" stroke="white" stroke-width="1.8" fill="none" stroke-linecap="round"/>
+  <!-- Wave B: up (shorter) -->
+  <polyline points="18,22 30,12" stroke="white" stroke-width="1.8" fill="none" stroke-linecap="round"/>
+  <!-- Wave C: down -->
+  <polyline points="30,12 46,26" stroke="white" stroke-width="1.8" fill="none" stroke-linecap="round"/>
+
+  <!-- Labels -->
+  <text x="3"  y="7"  font-size="7" fill="#aaa" font-family="sans-serif" font-weight="bold">A</text>
+  <text x="25" y="10" font-size="7" fill="#aaa" font-family="sans-serif" font-weight="bold">B</text>
+  <text x="44" y="27" font-size="7" fill="#aaa" font-family="sans-serif" font-weight="bold">C</text>
+
+  <!-- Arrowhead on C -->
+  <polyline points="43,24 46,26 43,27" stroke="white" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

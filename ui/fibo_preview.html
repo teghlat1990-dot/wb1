@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Fibo Icons Preview</title>
+<style>
+  body { background: #131722; color: #d1d4dc; font-family: sans-serif; padding: 30px; }
+  h1 { color: #fff; font-size: 18px; margin-bottom: 6px; }
+  h2 { color: #9ca3b0; font-size: 12px; letter-spacing: 1px; text-transform: uppercase; margin: 20px 0 10px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 14px; }
+  .card {
+    background: #1e222d;
+    border-radius: 6px;
+    padding: 12px 16px;
+    display: flex; flex-direction: column;
+    align-items: center; gap: 8px;
+    min-width: 110px;
+  }
+  .card:hover { background: #2a2e39; }
+  .label { font-size: 11px; color: #9ca3b0; text-align: center; }
+  .filename { font-size: 9px; color: #555; }
+  img { width: 54px; height: 30px; }
+  .sep { width: 100%; height: 1px; background: #363a45; margin: 10px 0; }
+</style>
+</head>
+<body>
+<h1>📐 WaveBasis Pro – Fibonacci Icons</h1>
+
+<h2>Main Button</h2>
+<div class="grid">
+  <div class="card">
+    <img src="fibo.svg">
+    <div class="label">Fibo (Haupt-Button)</div>
+    <div class="filename">fibo.svg</div>
+  </div>
+</div>
+
+<h2>Price Tools</h2>
+<div class="grid">
+  <div class="card">
+    <img src="fibo_price.svg">
+    <div class="label">Fibo Retracement</div>
+    <div class="filename">fibo_price.svg</div>
+  </div>
+  <div class="card">
+    <img src="fibo_extension.svg">
+    <div class="label">Fibo Extension</div>
+    <div class="filename">fibo_extension.svg</div>
+  </div>
+  <div class="card">
+    <img src="fibo_expansion.svg">
+    <div class="label">Fibo Expansion</div>
+    <div class="filename">fibo_expansion.svg</div>
+  </div>
+</div>
+
+<h2>Time &amp; Geometric Tools</h2>
+<div class="grid">
+  <div class="card">
+    <img src="fibo_time.svg">
+    <div class="label">Fibo Time</div>
+    <div class="filename">fibo_time.svg</div>
+  </div>
+  <div class="card">
+    <img src="fibo_fan.svg">
+    <div class="label">Fibo Fan</div>
+    <div class="filename">fibo_fan.svg</div>
+  </div>
+  <div class="card">
+    <img src="fibo_arc.svg">
+    <div class="label">Fibo Arc</div>
+    <div class="filename">fibo_arc.svg</div>
+  </div>
+</div>
+
+<div class="sep"></div>
+<p style="font-size:11px;color:#555;">
+  Alle SVGs in den <code>icons/</code>-Ordner neben <code>toolbar.py</code> legen.<br>
+  Unterschied: <strong>Extension</strong> = projiziert über High hinaus (A-B-C) |
+  <strong>Expansion</strong> = misst A→B und projiziert von C aus |
+  <strong>Retracement</strong> = Rücksetzer-Level zwischen zwei Punkten
+</p>
+</body>
+</html>
